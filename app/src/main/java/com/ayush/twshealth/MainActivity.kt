@@ -5,7 +5,6 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.BluetoothManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Canvas
@@ -24,6 +23,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.text.SimpleDateFormat
@@ -31,7 +31,7 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.max
 
-class ChartView(c: Context) : View(c) {
+class ChartView(c: android.content.Context) : View(c) {
     var vals: List<Double> = emptyList()
     var base = 0.0
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF8B97FF.toInt(); strokeWidth = 6f; style = Paint.Style.STROKE }
@@ -49,7 +49,7 @@ class ChartView(c: Context) : View(c) {
     override fun onDraw(cv: Canvas) {
         val pad = 16f * resources.displayMetrics.density
         if (vals.size < 2) {
-            cv.drawText("Needs two sessions that dropped at least 10%", pad, height / 2f, txt)
+            cv.drawText("Needs two completed sessions with ≥10% drop", pad, height / 2f, txt)
             return
         }
         val mx = max(vals.maxOrNull() ?: 1.0, base).coerceAtLeast(0.1) * 1.1
@@ -70,6 +70,8 @@ class MainActivity : Activity() {
     private lateinit var db: Db
     private lateinit var col: LinearLayout
     private lateinit var status: TextView
+    private lateinit var monitorSwitch: Switch
+    private lateinit var monitorDesc: TextView
     private lateinit var pct: TextView
     private lateinit var note: TextView
     private lateinit var uptime: TextView
@@ -88,8 +90,11 @@ class MainActivity : Activity() {
     private var cache: List<Db.Sess> = emptyList()
     private var loadedAt = 0L
     private var sig = ""
+    private var pendingEnableAfterPerm = false
+    private var updatingSwitch = false
 
     private val BG = 0xFF0D1514.toInt()
+    private val CARD = 0xFF14201E.toInt()
     private val TXT = 0xFFE6F0EE.toInt()
     private val MUTE = 0xFF8AA09B.toInt()
     private val ACC = 0xFF8B97FF.toInt()
@@ -101,19 +106,22 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun prefs() = getSharedPreferences("p", 0)
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         db = Db.get(this)
         build()
-        needPerms()
+        requestNeededPerms(enableMonitoringAfter = false)
     }
 
     override fun onResume() {
         super.onResume()
         loadedAt = 0L
+        syncSwitchUi()
+        if (Prefs.isMonitoringEnabled(this) && btOk()) {
+            ensureDefault()
+        }
         h.post(tick)
     }
 
@@ -127,28 +135,86 @@ class MainActivity : Activity() {
     private fun btOk() = Build.VERSION.SDK_INT < 31 ||
         checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
-    private fun needPerms() {
+    private fun requestNeededPerms(enableMonitoringAfter: Boolean) {
         val want = ArrayList<String>()
         if (!btOk()) want.add(Manifest.permission.BLUETOOTH_CONNECT)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             want.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (want.isEmpty()) startTracking() else requestPermissions(want.toTypedArray(), 1)
+        if (want.isEmpty()) {
+            ensureDefault()
+            if (enableMonitoringAfter) enableMonitoring()
+            else if (Prefs.isMonitoringEnabled(this)) startTracking()
+        } else {
+            pendingEnableAfterPerm = enableMonitoringAfter
+            requestPermissions(want.toTypedArray(), 1)
+        }
     }
 
     override fun onRequestPermissionsResult(rc: Int, perms: Array<out String>, res: IntArray) {
         super.onRequestPermissionsResult(rc, perms, res)
-        if (btOk()) startTracking() else Toast.makeText(this, "Bluetooth permission is needed to track your earbuds", Toast.LENGTH_LONG).show()
+        val shouldEnable = pendingEnableAfterPerm
+        pendingEnableAfterPerm = false
+        if (btOk()) {
+            ensureDefault()
+            if (shouldEnable) enableMonitoring()
+            else if (Prefs.isMonitoringEnabled(this)) startTracking()
+        } else {
+            Prefs.setMonitoringEnabled(this, false)
+            syncSwitchUi()
+            Toast.makeText(this, "Bluetooth permission is needed to track your earbuds", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun enableMonitoring() {
+        if (!btOk()) {
+            requestNeededPerms(enableMonitoringAfter = true)
+            return
+        }
+        ensureDefault()
+        Prefs.setMonitoringEnabled(this, true)
+        db.logEvent("MONITORING_ON", Prefs.targetName(this) ?: "No device chosen yet")
+        syncSwitchUi()
+        startTracking()
+        loadedAt = 0L
+    }
+
+    private fun disableMonitoring() {
+        Prefs.setMonitoringEnabled(this, false)
+        db.open()?.let {
+            db.endSession(it.id, System.currentTimeMillis())
+            db.logEvent("DISCONNECTED", "${it.device} (monitoring turned off)")
+        }
+        db.logEvent("MONITORING_OFF", "Disabled in app")
+        Prefs.setBatteryAvailability(this, Prefs.STATUS_UNKNOWN, "")
+        try {
+            stopService(Intent(this, TrackerService::class.java))
+        } catch (e: Exception) {
+        }
+        syncSwitchUi()
+        loadedAt = 0L
     }
 
     private fun startTracking() {
-        if (!btOk()) return
+        if (!btOk() || !Prefs.isMonitoringEnabled(this)) return
         ensureDefault()
         try {
             startForegroundService(Intent(this, TrackerService::class.java))
         } catch (e: Exception) {
             Toast.makeText(this, "Couldn’t start tracking: " + e.message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun syncSwitchUi() {
+        val enabled = Prefs.isMonitoringEnabled(this)
+        updatingSwitch = true
+        monitorSwitch.isChecked = enabled
+        updatingSwitch = false
+        monitorDesc.text = if (enabled) {
+            "On · service watches Bluetooth connection events; polling stops when disconnected"
+        } else {
+            "Off · no background service or battery polling running"
         }
     }
 
@@ -161,14 +227,14 @@ class MainActivity : Activity() {
 
     @SuppressLint("MissingPermission")
     private fun ensureDefault() {
-        if (prefs().getString("addr", null) != null) return
+        if (!btOk() || Prefs.targetAddr(this) != null) return
         val d = bonded().firstOrNull { (it.name ?: "").contains("trance", true) } ?: return
-        prefs().edit().putString("addr", d.address).putString("name", d.name).apply()
+        Prefs.setTarget(this, d.address, d.name ?: d.address)
     }
 
     @SuppressLint("MissingPermission")
     private fun chooseDevice() {
-        if (!btOk()) { needPerms(); return }
+        if (!btOk()) { requestNeededPerms(enableMonitoringAfter = false); return }
         val list = bonded()
         if (list.isEmpty()) {
             Toast.makeText(this, "Pair your earbuds in Bluetooth settings first", Toast.LENGTH_LONG).show()
@@ -177,18 +243,23 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Choose your earbuds")
             .setItems(list.map { it.name ?: it.address }.toTypedArray()) { _, i ->
                 val chosen = list[i]
-                val prevAddr = prefs().getString("addr", null)
+                val prevAddr = Prefs.targetAddr(this)
                 if (prevAddr != null && prevAddr != chosen.address) {
                     db.open()?.let { db.endSession(it.id, System.currentTimeMillis()) }
                 }
-                prefs().edit().putString("addr", chosen.address).putString("name", chosen.name ?: chosen.address).apply()
-                startTracking()
+                val chosenName = chosen.name ?: chosen.address
+                Prefs.setTarget(this, chosen.address, chosenName)
+                if (Prefs.isMonitoringEnabled(this)) {
+                    startTracking()
+                } else {
+                    Toast.makeText(this, "Selected $chosenName. Turn on Background monitoring to track.", Toast.LENGTH_LONG).show()
+                }
                 loadedAt = 0L
             }.show()
     }
 
     private fun notifyServiceRefresh() {
-        if (!btOk()) return
+        if (!btOk() || !Prefs.isMonitoringEnabled(this)) return
         try {
             startForegroundService(Intent(this, TrackerService::class.java).setAction(TrackerService.ACTION_REFRESH))
         } catch (e: Exception) {
@@ -208,22 +279,26 @@ class MainActivity : Activity() {
     private fun manual() {
         val s = db.open()
         if (s == null) {
-            Toast.makeText(this, "Tracking starts when your earbuds connect", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Start monitoring and connect earbuds to log into an active session", Toast.LENGTH_LONG).show()
             return
         }
         askNumber("Battery % now", false) {
             val v = it.toIntOrNull()
             if (v != null && v in 0..100) {
-                db.addReading(s.id, System.currentTimeMillis(), v)
+                db.addReading(s.id, System.currentTimeMillis(), v, "manual")
+                db.logEvent("MANUAL_READING", "$v%")
+                Prefs.setBatteryAvailability(this, Prefs.STATUS_OK, "manual")
                 loadedAt = 0L
                 notifyServiceRefresh()
+            } else {
+                Toast.makeText(this, "Enter a whole number from 0 to 100", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
     private fun setRated() {
-        askNumber("Playback hours when new", true) {
-            prefs().edit().putFloat("rated", it.toFloatOrNull() ?: 0f).apply()
+        askNumber("Playback hours when new (0 to clear)", true) {
+            Prefs.setRatedHours(this, (it.toFloatOrNull() ?: 0f).coerceAtLeast(0f))
             loadedAt = 0L
         }
     }
@@ -274,6 +349,36 @@ class MainActivity : Activity() {
 
         col.addView(tv("Trance Health", 26f, TXT, true))
         status = tv("", 14f, MUTE); col.addView(status)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(CARD)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14); bottomMargin = dp(8) }
+        }
+        val switchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val switchLabel = tv("Background monitoring", 16f, TXT, true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        monitorSwitch = Switch(this).apply {
+            setOnCheckedChangeListener { _, isChecked ->
+                if (updatingSwitch) return@setOnCheckedChangeListener
+                if (isChecked) enableMonitoring() else disableMonitoring()
+            }
+        }
+        switchRow.addView(switchLabel)
+        switchRow.addView(monitorSwitch)
+        monitorDesc = tv("", 12f, MUTE).apply { setPadding(0, dp(4), 0, 0) }
+        card.addView(switchRow)
+        card.addView(monitorDesc)
+        col.addView(card)
+
         pct = tv("--", 72f, TXT, true); col.addView(pct)
         note = tv("", 13f, MUTE); col.addView(note)
 
@@ -283,8 +388,11 @@ class MainActivity : Activity() {
         left = row("Time left at this rate")
         full = row("Est. full-charge playback")
 
-        section("Battery health")
-        hpct = tv("--", 40f, TXT, true); col.addView(hpct)
+        section("Estimated battery performance")
+        col.addView(tv("Runtime estimate vs. baseline (not direct cell capacity or chemical ageing).", 12f, MUTE).apply {
+            setPadding(0, 0, 0, dp(6))
+        })
+        hpct = tv("--", 34f, TXT, true); col.addView(hpct)
         hnote = tv("", 13f, MUTE); col.addView(hnote)
 
         section("Lifetime")
@@ -300,7 +408,7 @@ class MainActivity : Activity() {
         col.addView(btn("Choose earbuds") { chooseDevice() })
         col.addView(btn("Log battery % manually") { manual() })
         col.addView(btn("Set playback hours when new") { setRated() })
-        col.addView(btn("Clear all data") { confirm("Delete every session and reading?") { db.clear(); notifyServiceRefresh() } })
+        col.addView(btn("Clear all data") { confirm("Delete every session, reading, and event?") { db.clear(); notifyServiceRefresh() } })
 
         section("Sessions (long-press to delete)")
         hist = LinearLayout(this); hist.orientation = LinearLayout.VERTICAL
@@ -312,45 +420,59 @@ class MainActivity : Activity() {
         if (now - loadedAt > 3000) { cache = db.sessions(); loadedAt = now }
         val all = cache
         val act = all.lastOrNull { it.t1 == 0L }
-        val name = prefs().getString("name", null)
+        val name = Prefs.targetName(this)
+        val addr = Prefs.targetAddr(this)
+        val monitoringOn = Prefs.isMonitoringEnabled(this)
+        if (monitorSwitch.isChecked != monitoringOn) syncSwitchUi()
 
         status.text = when {
-            prefs().getString("addr", null) == null -> "Choose your earbuds to start tracking"
-            act != null -> "Connected to $name. Tracking automatically"
-            else -> "Waiting for $name to connect"
+            addr == null -> "Choose your earbuds to prepare tracking"
+            !monitoringOn -> "Selected: $name · monitoring is OFF"
+            act != null -> "Connected to $name · tracking automatically"
+            else -> "Monitoring ON · waiting for $name to connect"
         }
 
         if (act != null) {
             val pts = act.pts
-            val cur = pts.lastOrNull()?.second
+            val lastDet = db.lastReadingDetailed(act.id)
             uptime.text = Stats.dur(now - act.t0)
-            if (cur == null) {
+            if (lastDet == null) {
                 pct.text = "--"
-                note.text = "Connected, but no battery reading yet. If this stays empty, your phone isn’t receiving the battery level from these earbuds. Use “Log battery % manually”."
+                note.text = if (Prefs.batteryStatus(this) == Prefs.STATUS_UNAVAILABLE) {
+                    "Battery percentage unavailable from Bluetooth on this phone/earbuds. Use “Log battery % manually”."
+                } else {
+                    "Connected — checking Bluetooth battery level…"
+                }
                 rate.text = "--"; left.text = "--"; full.text = "--"
             } else {
                 val r = Stats.rate(pts)
-                pct.text = "$cur%"
-                note.text = "Last reading " + Stats.dur(now - pts.last().first) + " ago"
+                pct.text = "${lastDet.pct}%"
+                note.text = "Last reading " + Stats.dur(now - lastDet.t) + " ago · " + Prefs.sourceLabel(lastDet.src)
                 rate.text = if (r != null) String.format(Locale.getDefault(), "%.1f%%", r) else "--"
-                left.text = if (r != null) Stats.hrs(max(0.0, cur / r - (now - pts.last().first) / 3600000.0)) else "--"
+                left.text = if (r != null) Stats.hrs(max(0.0, lastDet.pct / r - (now - lastDet.t) / 3600000.0)) else "--"
                 full.text = if (r != null) Stats.hrs(100 / r) + (if (Stats.drop(pts) < 5) " (rough)" else "") else "--"
             }
         } else {
-            pct.text = "--"; note.text = ""
+            pct.text = "--"
+            note.text = if (monitoringOn) "" else "Turn on Background monitoring above to auto-track when earbuds connect."
             uptime.text = "0m"; rate.text = "--"; left.text = "--"; full.text = "--"
         }
 
-        val rated = prefs().getFloat("rated", 0f).toDouble()
-        val hl = Stats.health(all, rated)
-        if (hl != null) {
-            val g = when { hl.pct >= 85 -> "Good" to 0xFF48C78E.toInt(); hl.pct >= 70 -> "Fair" to 0xFFE8A43A.toInt(); else -> "Weak" to 0xFFEF6A62.toInt() }
-            hpct.text = "${hl.pct}%  ${g.first}"
-            hpct.setTextColor(g.second)
-            hnote.text = "Recent full-charge playback " + Stats.hrs(hl.recent) + " vs " + Stats.hrs(hl.base) + (if (rated > 0) " when new." else " at your best.")
+        val rated = Prefs.ratedHours(this)
+        val est = Stats.estimate(all, rated)
+        if (est != null) {
+            val color = when (est.tier) {
+                "Good" -> 0xFF48C78E.toInt()
+                "Fair" -> 0xFFE8A43A.toInt()
+                else -> 0xFFEF6A62.toInt()
+            }
+            hpct.text = "${est.pct}%  ${est.tier} (est.)"
+            hpct.setTextColor(color)
+            val baseDesc = if (est.usesUserBaseline) "user \"when new\" rating" else "best observed session"
+            hnote.text = "Recent avg ${Stats.hrs(est.recentHours)} vs ${Stats.hrs(est.baseHours)} ($baseDesc) · Samples: ${est.sampleCount} · Confidence: ${est.confidence}"
         } else {
             hpct.text = "--"; hpct.setTextColor(TXT)
-            hnote.text = "Use the earbuds until the battery has dropped at least 10% in one session. Health compares your current full-charge playback with your best."
+            hnote.text = "Needs at least 1 completed session with ≥10% battery drop (≥5m span). Compares recent runtime against a baseline."
         }
 
         val total = all.sumOf { (if (it.t1 > 0) it.t1 else now) - it.t0 }
@@ -358,24 +480,24 @@ class MainActivity : Activity() {
         tUp.text = Stats.dur(total)
         tN.text = all.size.toString()
         tRate.text = if (rs.isNotEmpty()) String.format(Locale.getDefault(), "%.1f%%", rs.average()) else "--"
-        tBest.text = if (hl != null) Stats.hrs(hl.best) else "--"
+        tBest.text = if (est != null) Stats.hrs(est.bestHours) else "--"
 
         val ptsSum = all.sumOf { it.pts.size }
         val lastPt = all.lastOrNull()?.pts?.lastOrNull()?.first ?: 0L
         val activeMin = if (act != null) now / 60000 else 0L
         val s = "${all.size}:$ptsSum:${all.lastOrNull()?.id}:${all.lastOrNull()?.t1}:$lastPt:$activeMin:$rated"
-        if (s != sig) { sig = s; drawStatic(all, hl) }
+        if (s != sig) { sig = s; drawStatic(all, est) }
     }
 
-    private fun drawStatic(all: List<Db.Sess>, hl: Stats.Health?) {
-        val fulls = all.filter { it.t1 > 0 && Stats.drop(it.pts) >= 10 }.mapNotNull { x -> Stats.rate(x.pts)?.let { 100.0 / it } }
+    private fun drawStatic(all: List<Db.Sess>, est: Stats.PerformanceEstimate?) {
+        val fulls = all.filter { Stats.isQualifyingSession(it) }.mapNotNull { x -> Stats.rate(x.pts)?.let { 100.0 / it } }
         chart.vals = fulls
-        chart.base = hl?.base ?: 0.0
+        chart.base = est?.baseHours ?: 0.0
         chart.invalidate()
 
         hist.removeAllViews()
         val f = SimpleDateFormat("d MMM HH:mm", Locale.getDefault())
-        if (all.isEmpty()) hist.addView(tv("Nothing yet. Connect your earbuds and it starts on its own.", 14f, MUTE))
+        if (all.isEmpty()) hist.addView(tv("Nothing yet. Enable monitoring and connect your earbuds.", 14f, MUTE))
         for (x in all.reversed().take(20)) {
             val r = Stats.rate(x.pts)
             val end = if (x.t1 > 0) x.t1 else System.currentTimeMillis()
